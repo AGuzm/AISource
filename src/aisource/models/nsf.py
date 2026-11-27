@@ -28,7 +28,11 @@ from zuko.transforms import AffineTransform, SigmoidTransform
 
 from .base import BaseGenerator, Particle
 
-
+def bounded_nsf(features: int, transforms : int, bins: int, hidden: list [int]) ->Flow:
+    """NSF with logit before the SPLINE"""
+    nsf = zuko.flows.NSF(features, transforms = transforms, bins = bins, hidden_features = hidden)
+    logit = UnconditionalTransform(lambda: SigmoidTransform().inv)
+    return Flow(transform = [logit, *list(nsf.transform.transforms)], base = nsf.base)
 class NSFlow(BaseGenerator):
     """NFs"""
 
