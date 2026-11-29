@@ -1,270 +1,327 @@
-"""Construcción del self.flow normalizador y evaluación de la verosimilitud.
+"""Neural spline flow generator for neutron phase spaces.
 
-`construir` traduce un diccionario de hiperparámetros a un self.flow de zuko, de
-modo que la arquitectura sea un dato de la corrida y no esté escrita en el
-código. Arquitecturas disponibles:
-
-    NSF      splines racionales cuadráticas, para el bloque no circular
-    NCSF     idem pero circular, para phi (base uniforme en [-pi, pi])
-    MAF      autorregresivo afín
-    RealNVP  acoplamiento afín (NICE con máscaras aleatorias)
-
-El resto del módulo evalúa log p. La bandera `circular` decide la firma: el
-modelo circular es condicional, p(phi | z), y se evalúa como `self.flow(z)`; el
-otro es incondicional, p(z), y se evalúa como `self.flow()`. `nll` devuelve la
-verosimilitud negativa media ponderada por los pesos del MCPL en el espacio
-estandarizado del self.flow (sin offset del cambio de variable).
+Factorizes the density as p(u) · p(position | u) · p(angles | u, position),
+with one normalizing flow per factor.
 """
 
+import gc
 import math
-import time
 
 import numpy as np
 import torch
 import zuko
+from torch import nn
 from torch.utils.data import DataLoader
 from zuko.lazy import Flow, UnconditionalTransform
-from zuko.transforms import AffineTransform, SigmoidTransform
+from zuko.transforms import SigmoidTransform
 
 from .base import BaseGenerator, Particle
 
-def bounded_nsf(features: int, transforms : int, bins: int, hidden: list [int]) ->Flow:
+ANGLES = ["phi", "psi"]
+LETHARGY = "u"
+PAD = 0.01
+EPS = 1e-9
+CLIP = 1e-6
+
+
+def bounded_nsf(
+    features: int, context: int = 0, *, transforms: int, bins: int, hidden: list[int]
+) -> Flow:
     """NSF with logit before the SPLINE"""
-    nsf = zuko.flows.NSF(features, transforms = transforms, bins = bins, hidden_features = hidden)
+    nsf = zuko.flows.NSF(
+        features, context=context, transforms=transforms, bins=bins, hidden_features=hidden
+    )
     logit = UnconditionalTransform(lambda: SigmoidTransform().inv)
-    return Flow(transform = [logit, *list(nsf.transform.transforms)], base = nsf.base)
+    return Flow(transform=[logit, *list(nsf.transform.transforms)], base=nsf.base)
+
+
+def nll(flow, y, c, w):
+    """Weighted mean negative log-likelihood of y given c (c None: unconditional flow)."""
+    log_p = flow().log_prob(y) if c is None else flow(c).log_prob(y)
+    return -(log_p * w).sum() / w.sum()
+
+
 class NSFlow(BaseGenerator):
-    """NFs"""
+    """Neural spline flow generator for a neutron phase space with circular angles.
+    p(u) · p(position | u) · p(angles | u, position), with a flow for each factor."""
 
     def __init__(
-        self, particle: Particle, device: str, seed: int | None, bounds=None
+        self,
+        particle: Particle,
+        transforms_lethargy: int = 3,
+        bins_lethargy: int = 128,
+        transforms_position: int = 3,
+        bins_position: int = 8,
+        hidden_position: tuple[int, ...] = (64, 64),
+        transforms_angles: int = 3,
+        bins_angles: int = 5,
+        hidden_angles: tuple[int, ...] = (64, 64),
+        device: str = "cpu",
+        seed: int | None = None,
     ) -> None:
         super().__init__(particle, device, seed)
-        self.epochs = None
-        self.batch_size = None
-        self.lr = None
-        self.bounds = [0.0] * (self.ndim - 1), [1.0] * (self.ndim - 1)
-        self.flow_z = self.construir(self.ndim - 1, bounds=self.bounds).to(self.device)
-        self.flow_phi = self.construir(1, context=self.ndim - 1, bounds=self.bounds).to(
-            self.device
-        )
-
-    def prep(self, nsf, bounds):
-        """Antepone min-max -> logit al NSF para confinar su salida a (a, b) por dimensión.
-
-        La base y el spline viven en R; la logit mapea (a,b)->(0,1)->R al entrenar,
-        y la sigmoide confina de vuelta a (a,b) al samplear, así ninguna muestra
-        sale del rango. zuko lleva el jacobiano de todo esto en el sel.flog_prob.
-        """
-        a = torch.as_tensor(bounds[0], dtype=torch.float32)
-        b = torch.as_tensor(bounds[1], dtype=torch.float32)
-        # (a,b) -> (0,1): s = loc + scale*x
-        scale, loc = 1.0 / (b - a), -a / (b - a)
-        transforms = [
-            UnconditionalTransform(
-                AffineTransform, loc, scale, buffer=True
-            ),  # (a,b) -> (0,1)
-            # logit (0,1) -> R
-            UnconditionalTransform(lambda: SigmoidTransform().inv),
-            # el NSF en R
-            *list(nsf.transform.transforms),
+        names = particle.training_phase_space
+        if LETHARGY not in names or not set(ANGLES) & set(names):
+            raise ValueError(
+                f"the particle needs a '{LETHARGY}' column and an angle column {ANGLES}")
+        self.angles = [name for name in names if name in ANGLES]
+        self.position = [
+            name for name in names if name not in ANGLES and name != LETHARGY
         ]
-        return Flow(transform=transforms, base=nsf.base)
-
-    def construir(
-        self,
-        dim: int,
-        arch: str = "NSF",
-        context=0,
-        layers=3,
-        hidden_width=64,
-        hidden_depth=2,
-        bounds=None,
-        bins=6,
-    ):
-        comun = {
-            "context": context,
-            "transforms": layers,
-            "hidden_features": [hidden_width] * hidden_depth,
-            "activation": torch.nn.ReLU,
+        self.order = [
+            names.index(name) for name in [LETHARGY, *self.position, *self.angles]
+        ]
+        # columns u and position, the first ones in self.order
+        self.bounded = 1 + len(self.position)
+        self.cosine = self.position.index(
+            "mu") + 1 if "mu" in self.position else None
+        self.history = {}
+        self.architecture = {
+            "transforms_lethargy": transforms_lethargy,
+            "bins_lethargy": bins_lethargy,
+            "transforms_position": transforms_position,
+            "bins_position": bins_position,
+            "hidden_position": hidden_position,
+            "transforms_angles": transforms_angles,
+            "bins_angles": bins_angles,
+            "hidden_angles": hidden_angles,
         }
-        if arch == "NSF":
-            nsf = zuko.flows.NSF(dim, bins=bins, **comun)
-            return nsf if bounds is None else self.prep(nsf, bounds)
-        if arch == "NCSF":
-            return zuko.flows.NCSF(dim, bins=bins, **comun)
-        if arch == "MAF":
-            return zuko.flows.MAF(dim, **comun)
-        if arch == "RealNVP":
-            return zuko.flows.coupling.NICE(dim, randmask=True, **comun)
-        raise ValueError(f"err not found: {arch}")
-
-    def n_parametros(
-        self,
-    ):
-        """Cantidad de parámetros entrenables del self.flow."""
-        return sum(p.numel() for p in self.flow.parameters() if p.requires_grad)
-
-    def flog_prob(self, flow, z, phi, circular):
-        """log p de un batch. El modelo circular es p(phi | z), el otro es p(z)."""
-        if circular:
-            return flow(z).log_prob(phi)
-        return flow().log_prob(z)
-
-    @torch.no_grad()
-    def nll(self, flow, particulas, circular):
-        """NLL media de una partición, ponderada por los pesos (espacio estandarizado).
-
-        Suma -log p pesado por w y divide por la suma de pesos. Mueve los tensores al
-        device del self.flow, así corre en GPU si el self.flow está en GPU.
-        """
-        flow.eval()
-        device = next(flow.parameters()).device
-        z = particulas.z.to(device)
-        phi = particulas.phi.to(device)
-        w = particulas.w.to(device)
-        nll_p = float((-self.flog_prob(flow, z, phi, circular) * w).sum())
-        return nll_p / float(w.sum())
-
-    def _fit(
-        self,
-        flow,
-        train: np.ndarray,
-        validation: np.ndarray,
-        epochs: int = 100,
-        batch_size: int = 32,
-        wgt_dc: float = 0.0,
-        seed: int = 0,
-        circular: bool = False,
-        verbose: bool = True,
-        patience: int = 20,
-        lr: float = 1e-3,
-    ) -> None:
-
-        self.epochs = epochs
-        self.batch_size = batch_size
-        self.lr = lr
-        # train = self._check_input_array(train)
-        # train = self._to_tensor(train)
-        # validation = self._check_input_array(validation)
-        # validation = self._to_tensor(validation)
-        self.wgt_dc = wgt_dc
-        self.seed = seed
-        self.circ = circular
-
-        self.device = next(flow.parameters()).device
-        train_loader = DataLoader(
-            train,
-            batch_size=int(batch_size),
-            shuffle=True,
-            generator=torch.Generator().manual_seed(seed),
-        )
-
-        opt = torch.optim.Adam(flow.parameters(), lr=lr, weight_decay=wgt_dc)
-
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
-
-        best, best_epoch, best_state = math.inf, -1, None
-        no_improvement = 0
-        history = []
-        t0 = time.time()
-        for epoca in range(epochs):
-            flow.train()
-            sum_loss, sum_w = 0.0, 0.0
-            for zb, phib, wb in train_loader:
-                zb, phib, wb = (
-                    zb.to(self.device),
-                    phib.to(self.device),
-                    wb.to(self.device),
-                )
-                loss = -(self.flog_prob(flow, zb, phib, circular) * wb).sum() / wb.sum()
-                loss.backward()
-                opt.step()
-                opt.zero_grad()
-
-                sum_loss += float(loss.detach()) * float(wb.sum())
-                sum_w += float(wb.sum())
-            train_nll = sum_loss / sum_w
-            val_nll = self.nll(flow, validation, circular)
-            lr = self.lr
-            history.append(
-                {
-                    "epoca": epoca,
-                    "train_nll": train_nll,
-                    "val_nll": val_nll,
-                    "lr": lr,
-                    "time": time.time() - t0,
-                }
-            )
-            if verbose:
-                print(
-                    f"epoch {epoca:3d}  train {train_nll:+.4f}  "
-                    f"validation {val_nll:+.4f}  lr {lr:.2e}",
-                    flush=True,
-                )
-            sched.step()
-            if val_nll < best - 1e-5:
-                best, best_epoch = val_nll, epoca
-                best_state = {
-                    k: v.detach().cpu().clone() for k, v in flow.state_dict().items()
-                }
-                no_improvement = 0
-            else:
-                no_improvement += 1
-                if no_improvement >= patience:
-                    print(
-                        f"early stopping in epoch {epoca} "
-                        f"(best: {best_epoch}, validation {best:+.4f})"
-                    )
-                    break
-
-        print(
-            f"\nbest validation NLL = {best:+.6f} (epoch {best_epoch})"
-            f"in {time.time() - t0:.0f} s"
-        )
-        return best_state, history
+        self.flows = nn.ModuleDict(
+            {
+                "lethargy": bounded_nsf(
+                    1, transforms=transforms_lethargy, bins=bins_lethargy, hidden=[]
+                ),
+                "position": bounded_nsf(
+                    len(self.position),
+                    1,
+                    transforms=transforms_position,
+                    bins=bins_position,
+                    hidden=list(hidden_position),
+                ),
+                "angles": zuko.flows.NCSF(
+                    len(self.angles),
+                    context=self.bounded,
+                    transforms=transforms_angles,
+                    bins=bins_angles,
+                    hidden_features=list(hidden_angles),
+                ),
+            }
+        ).to(self.device)
 
     def fit(
         self,
-        train: np.ndarray,
-        validation: np.ndarray,
-        epochs: int = 100,
-        batch_size: int = 32,
-        wgt_dc: float = 0.0,
+        train,
+        validation,
+        epochs_lethargy: int = 100,
+        batch_size_lethargy: int = 256,
+        lr_lethargy: float = 1e-3,
+        wgt_dc_lethargy: float = 0.0,
+        patience_lethargy: int = 20,
+        epochs_position: int = 100,
+        batch_size_position: int = 2_048,
+        lr_position: float = 1e-3,
+        wgt_dc_position: float = 0.0,
+        patience_position: int = 20,
+        epochs_angles: int = 100,
+        batch_size_angles: int = 2_048,
+        lr_angles: float = 1e-3,
+        wgt_dc_angles: float = 0.0,
+        patience_angles: int = 20,
         seed: int = 0,
         verbose: bool = True,
-        patience: int = 20,
-        lr: float = 1e-3,
-    ) -> None:
-        _ = self._fit(
-            self.flow_z,
-            train,
-            validation,
-            epochs,
-            batch_size,
-            wgt_dc,
-            seed,
-            False,
-            verbose,
-            patience,
-            lr,
+        weights=None,
+        validation_weights=None,
+    ):
+        train, validation = self._check_input_array(train), self._check_input_array(
+            validation
         )
-        _p = self._fit(
-            self.flow_phi,
-            train,
-            validation,
-            epochs,
-            batch_size,
-            wgt_dc,
-            seed,
-            True,
-            verbose,
-            patience,
-            lr,
+        reparametrized = self._reparametrize(train)
+        self.low = np.min(reparametrized, axis=0)  # min-max of each column
+        self.width = np.max(reparametrized, axis=0) - self.low
+        data, val_data = self._prepare(train, weights), self._prepare(
+            validation, validation_weights
         )
 
+        self.history["lethargy"] = self._fit(
+            "lethargy",
+            data,
+            val_data,
+            epochs=epochs_lethargy,
+            batch_size=batch_size_lethargy,
+            lr=lr_lethargy,
+            wgt_dc=wgt_dc_lethargy,
+            patience=patience_lethargy,
+            seed=seed,
+            verbose=verbose,
+        )
+
+        self.history["position"] = self._fit(
+            "position",
+            data,
+            val_data,
+            epochs=epochs_position,
+            batch_size=batch_size_position,
+            lr=lr_position,
+            wgt_dc=wgt_dc_position,
+            patience=patience_position,
+            seed=seed,
+            verbose=verbose,
+        )
+
+        self.history["angles"] = self._fit(
+            "angles",
+            data,
+            val_data,
+            epochs=epochs_angles,
+            batch_size=batch_size_angles,
+            lr=lr_angles,
+            wgt_dc=wgt_dc_angles,
+            patience=patience_angles,
+            seed=seed,
+            verbose=verbose,
+        )
+
+    def _fit(
+        self,
+        name,
+        data,
+        val_data,
+        epochs,
+        batch_size,
+        lr,
+        wgt_dc,
+        patience,
+        seed,
+        verbose,
+    ):
+        """Train the flow ``name`` on its (target, context, weights), load its best epoch and return the history."""
+        flow, (y, c,
+               w), validation = self.flows[name], data[name], val_data[name]
+        if verbose:
+            print(
+                f"--- flow '{name}': epochs {epochs}, batch {batch_size}, lr {lr}, wgt_dc {wgt_dc}"
+            )
+        loader = DataLoader(
+            torch.arange(len(y)),
+            batch_size=batch_size,
+            shuffle=True,
+            generator=torch.Generator().manual_seed(seed),
+        )  # batches of row indices
+        opt = torch.optim.Adam(flow.parameters(), lr=lr, weight_decay=wgt_dc)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+        history, best, best_epoch = [], math.inf, 0
+        for epoch in range(epochs):
+            flow.train()
+            total = 0.0
+            for i in loader:
+                loss = nll(flow, y[i], None if c is None else c[i], w[i])
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                total += float(loss.detach()) * float(w[i].sum())
+            flow.eval()
+            with torch.no_grad():
+                history.append(
+                    {
+                        "train_nll": total / float(w.sum()),
+                        "val_nll": float(nll(flow, *validation)),
+                        "lr": sched.get_last_lr()[0],
+                    }
+                )
+            sched.step()
+            if verbose:
+                print(
+                    f"epoch {epoch:3d}  train {history[-1]['train_nll']:+.4f}  "
+                    f"validation {history[-1]['val_nll']:+.4f}  lr {history[-1]['lr']:.2e}"
+                )
+            if history[-1]["val_nll"] < best - 1e-5:
+                best, best_epoch = history[-1]["val_nll"], epoch
+                best_state = {
+                    k: v.detach().clone() for k, v in flow.state_dict().items()
+                }
+            elif epoch - best_epoch >= patience:
+                break
+        flow.load_state_dict(best_state)
+        if verbose:
+            print(f"best validation NLL {best:+.6f} at epoch {best_epoch}")
+        return history
+
+    def _prepare(self, values, weights):
+        """Training data of every flow: (target, context, weights); context None: unconditional."""
+        scaled = PAD + (1 - 2 * PAD) * \
+            (self._reparametrize(values) - self.low) / self.width
+        z = self._to_tensor(np.clip(scaled, CLIP, 1 - CLIP))
+        a = self._to_tensor(np.deg2rad(values[:, self.order[self.bounded:]]))
+        w = self._to_tensor(np.ones(len(values))
+                            if weights is None else weights)
+        return {
+            "lethargy": (z[:, :1], None, w),
+            "position": (z[:, 1:], z[:, :1], w),
+            "angles": (a, z, w),
+        }
+
+    def _reparametrize(self, values):
+        """The columns u and position, in that order, with atanh(mu): it maps [-1, 1] to R, so that a beam peaked at
+        mu = 1 does not pile up at the edge of the min-max."""
+        z = values[
+            :, self.order[: self.bounded]
+        ]  # indexing with a list already gives a new array
+        if self.cosine is not None:
+            z[:, self.cosine] = np.arctanh(
+                np.clip(z[:, self.cosine], -1 + EPS, 1 - EPS)
+            )
+        return z
+
     @torch.no_grad()
-    def sample(self, n: int) -> np.ndarray:
-        z = self.flow_z().sample((n,))
-        p = torch.cat([z, self.flujo_phi(z).sample()], dim=1)
-        return p
+    def sample(self, n, batch=20_000):
+        """n rows in the column order and units of the training data, ``batch`` at a time (bounds the memory)."""
+        batch = min(batch, n)
+        blocks = []
+        while len(blocks) * batch < n:
+            u = self.flows["lethargy"]().sample((batch,))
+            z = torch.cat([u, self.flows["position"](u).sample()], dim=1)
+            a = self.flows["angles"](z).sample()
+            block = np.empty((batch, self.ndim), dtype=np.float32)
+            block[:, self.order] = np.column_stack(
+                [self._decode(z.cpu().numpy()), np.rad2deg(
+                    a.cpu().numpy()) % 360]
+            )
+            blocks.append(block)
+            gc.collect()
+        return np.concatenate(blocks)[:n]
+
+    def to_dict(self):
+        """Everything ``from_dict`` needs to rebuild the trained model (it goes through ``torch.save``)."""
+        return {
+            "names": list(self.Particle.training_phase_space),
+            "particle_type": self.Particle.particle_type,
+            "architecture": self.architecture,
+            "low": self.low,
+            "width": self.width,
+            "flows": self.flows.state_dict(),
+            "history": self.history,
+        }
+
+    @classmethod
+    def from_dict(cls, state, device="cpu"):
+        """The trained model saved by ``to_dict``, ready to ``sample``."""
+        model = cls(
+            Particle(state["names"], state["particle_type"]),
+            **state["architecture"],
+            device=device,
+        )
+        model.flows.load_state_dict(state["flows"])
+        model.low, model.width, model.history = (
+            state["low"],
+            state["width"],
+            state["history"],
+        )
+        model.flows.eval()
+        return model
+
+    def _decode(self, z):
+        """Inverse of the scaling in _prepare"""
+        z = self.low + (z - PAD) / (1 - 2 * PAD) * self.width
+        if self.cosine is not None:
+            z[:, self.cosine] = np.tanh(z[:, self.cosine])
+        return z
