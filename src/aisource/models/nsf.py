@@ -29,7 +29,11 @@ def bounded_nsf(
 ) -> Flow:
     """NSF with logit before the SPLINE"""
     nsf = zuko.flows.NSF(
-        features, context=context, transforms=transforms, bins=bins, hidden_features=hidden
+        features,
+        context=context,
+        transforms=transforms,
+        bins=bins,
+        hidden_features=hidden,
     )
     logit = UnconditionalTransform(lambda: SigmoidTransform().inv)
     return Flow(transform=[logit, *list(nsf.transform.transforms)], base=nsf.base)
@@ -63,7 +67,8 @@ class NSFlow(BaseGenerator):
         names = particle.training_phase_space
         if LETHARGY not in names or not set(ANGLES) & set(names):
             raise ValueError(
-                f"the particle needs a '{LETHARGY}' column and an angle column {ANGLES}")
+                f"the particle needs a '{LETHARGY}' column and an angle column {ANGLES}"
+            )
         self.angles = [name for name in names if name in ANGLES]
         self.position = [
             name for name in names if name not in ANGLES and name != LETHARGY
@@ -73,8 +78,7 @@ class NSFlow(BaseGenerator):
         ]
         # columns u and position, the first ones in self.order
         self.bounded = 1 + len(self.position)
-        self.cosine = self.position.index(
-            "mu") + 1 if "mu" in self.position else None
+        self.cosine = self.position.index("mu") + 1 if "mu" in self.position else None
         self.history = {}
         self.architecture = {
             "transforms_lethargy": transforms_lethargy,
@@ -194,9 +198,9 @@ class NSFlow(BaseGenerator):
         seed,
         verbose,
     ):
-        """Train the flow ``name`` on its (target, context, weights), load its best epoch and return the history."""
-        flow, (y, c,
-               w), validation = self.flows[name], train_data[name], val_data[name]
+        """Train the flow ``name`` on its (target, context, weights),
+        load its best epoch and return the history."""
+        flow, (y, c, w), validation = self.flows[name], train_data[name], val_data[name]
         if verbose:
             print(
                 f"--- flow '{name}': epochs {epochs}, batch {batch_size}, lr {lr}, wgt_dc {wgt_dc}"
@@ -214,7 +218,12 @@ class NSFlow(BaseGenerator):
             flow.train()
             total = 0.0
             for i in loader:
-                loss = nll(flow, y[i], None if c is None else c[i], w[i])
+                yi, ci, wi = (
+                    y[i].to(self.device),
+                    None if c is None else c[i].to(self.device),
+                    w[i].to(self.device),
+                )
+                loss = nll(flow, yi, ci, wi)
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
@@ -247,13 +256,14 @@ class NSFlow(BaseGenerator):
         return history
 
     def _prepare(self, values, weights):
-        """Training train_data of every flow: (target, context, weights); context None: unconditional."""
-        scaled = PAD + (1 - 2 * PAD) * \
-            (self._reparametrize(values) - self.low) / self.width
+        """Training train_data of every flow: (target, context, weights); 
+        context None: unconditional."""
+        scaled = (
+            PAD + (1 - 2 * PAD) * (self._reparametrize(values) - self.low) / self.width
+        )
         z = self._to_tensor(np.clip(scaled, CLIP, 1 - CLIP))
-        a = self._to_tensor(np.deg2rad(values[:, self.order[self.bounded:]]))
-        w = self._to_tensor(np.ones(len(values))
-                            if weights is None else weights)
+        a = self._to_tensor(np.deg2rad(values[:, self.order[self.bounded :]]))
+        w = self._to_tensor(np.ones(len(values)) if weights is None else weights)
         return {
             "lethargy": (z[:, :1], None, w),
             "position": (z[:, 1:], z[:, :1], w),
@@ -261,8 +271,8 @@ class NSFlow(BaseGenerator):
         }
 
     def _reparametrize(self, values):
-        """The columns u and position, in that order, with atanh(mu): it maps [-1, 1] to R, so that a beam peaked at
-        mu = 1 does not pile up at the edge of the min-max."""
+        """The columns u and position, in that order, with atanh(mu): it maps [-1, 1] to R, 
+        so that a beam peaked at mu = 1 does not pile up at the edge of the min-max."""
         z = values[
             :, self.order[: self.bounded]
         ]  # indexing with a list already gives a new array
@@ -274,7 +284,8 @@ class NSFlow(BaseGenerator):
 
     @torch.no_grad()
     def sample(self, n, batch=20_000):
-        """n rows in the column order and units of the training train_data, ``batch`` at a time (bounds the memory)."""
+        """n rows in the column order and units of the training train_data, ``batch`` 
+        at a time (bounds the memory)."""
         batch = min(batch, n)
         blocks = []
         while len(blocks) * batch < n:
@@ -283,15 +294,15 @@ class NSFlow(BaseGenerator):
             a = self.flows["angles"](z).sample()
             block = np.empty((batch, self.ndim), dtype=np.float32)
             block[:, self.order] = np.column_stack(
-                [self._decode(z.cpu().numpy()), np.rad2deg(
-                    a.cpu().numpy()) % 360]
+                [self._decode(z.cpu().numpy()), np.rad2deg(a.cpu().numpy()) % 360]
             )
             blocks.append(block)
             gc.collect()
         return np.concatenate(blocks)[:n]
 
     def to_dict(self):
-        """Everything ``from_dict`` needs to rebuild the trained model (it goes through ``torch.save``)."""
+        """Everything ``from_dict`` needs to rebuild the trained model
+          (it goes through ``torch.save``)."""
         return {
             "names": list(self.Particle.training_phase_space),
             "particle_type": self.Particle.particle_type,
