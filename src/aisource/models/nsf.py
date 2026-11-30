@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import zuko
 from torch import nn
-from torch.utils.data import DataLoader
+from torch.utils.train_data import DataLoader
 from zuko.lazy import Flow, UnconditionalTransform
 from zuko.transforms import SigmoidTransform
 
@@ -138,13 +138,13 @@ class NSFlow(BaseGenerator):
         reparametrized = self._reparametrize(train)
         self.low = np.min(reparametrized, axis=0)  # min-max of each column
         self.width = np.max(reparametrized, axis=0) - self.low
-        data, val_data = self._prepare(train, weights), self._prepare(
+        train_data, val_data = self._prepare(train, weights), self._prepare(
             validation, validation_weights
         )
 
         self.history["lethargy"] = self._fit(
             "lethargy",
-            data,
+            train_data,
             val_data,
             epochs=epochs_lethargy,
             batch_size=batch_size_lethargy,
@@ -157,7 +157,7 @@ class NSFlow(BaseGenerator):
 
         self.history["position"] = self._fit(
             "position",
-            data,
+            train_data,
             val_data,
             epochs=epochs_position,
             batch_size=batch_size_position,
@@ -170,7 +170,7 @@ class NSFlow(BaseGenerator):
 
         self.history["angles"] = self._fit(
             "angles",
-            data,
+            train_data,
             val_data,
             epochs=epochs_angles,
             batch_size=batch_size_angles,
@@ -184,7 +184,7 @@ class NSFlow(BaseGenerator):
     def _fit(
         self,
         name,
-        data,
+        train_data,
         val_data,
         epochs,
         batch_size,
@@ -196,7 +196,7 @@ class NSFlow(BaseGenerator):
     ):
         """Train the flow ``name`` on its (target, context, weights), load its best epoch and return the history."""
         flow, (y, c,
-               w), validation = self.flows[name], data[name], val_data[name]
+               w), validation = self.flows[name], train_data[name], val_data[name]
         if verbose:
             print(
                 f"--- flow '{name}': epochs {epochs}, batch {batch_size}, lr {lr}, wgt_dc {wgt_dc}"
@@ -247,7 +247,7 @@ class NSFlow(BaseGenerator):
         return history
 
     def _prepare(self, values, weights):
-        """Training data of every flow: (target, context, weights); context None: unconditional."""
+        """Training train_data of every flow: (target, context, weights); context None: unconditional."""
         scaled = PAD + (1 - 2 * PAD) * \
             (self._reparametrize(values) - self.low) / self.width
         z = self._to_tensor(np.clip(scaled, CLIP, 1 - CLIP))
@@ -274,7 +274,7 @@ class NSFlow(BaseGenerator):
 
     @torch.no_grad()
     def sample(self, n, batch=20_000):
-        """n rows in the column order and units of the training data, ``batch`` at a time (bounds the memory)."""
+        """n rows in the column order and units of the training train_data, ``batch`` at a time (bounds the memory)."""
         batch = min(batch, n)
         blocks = []
         while len(blocks) * batch < n:
