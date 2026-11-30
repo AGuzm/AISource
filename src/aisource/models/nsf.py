@@ -78,7 +78,8 @@ class NSFlow(BaseGenerator):
         ]
         # columns u and position, the first ones in self.order
         self.bounded = 1 + len(self.position)
-        self.cosine = self.position.index("mu") + 1 if "mu" in self.position else None
+        self.cosine = self.position.index(
+            "mu") + 1 if "mu" in self.position else None
         self.history = {}
         self.architecture = {
             "transforms_lethargy": transforms_lethargy,
@@ -200,7 +201,8 @@ class NSFlow(BaseGenerator):
     ):
         """Train the flow ``name`` on its (target, context, weights),
         load its best epoch and return the history."""
-        flow, (y, c, w), validation = self.flows[name], train_data[name], val_data[name]
+        flow, (y, c,
+               w), validation = self.flows[name], train_data[name], val_data[name]
         if verbose:
             print(
                 f"--- flow '{name}': epochs {epochs}, batch {batch_size}, lr {lr}, wgt_dc {wgt_dc}"
@@ -219,9 +221,9 @@ class NSFlow(BaseGenerator):
             total = 0.0
             for i in loader:
                 yi, ci, wi = (
-                    y[i].to(self.device),
-                    None if c is None else c[i].to(self.device),
-                    w[i].to(self.device),
+                    y[i],
+                    None if c is None else c[i],
+                    w[i],
                 )
                 loss = nll(flow, yi, ci, wi)
                 opt.zero_grad()
@@ -259,11 +261,15 @@ class NSFlow(BaseGenerator):
         """Training train_data of every flow: (target, context, weights); 
         context None: unconditional."""
         scaled = (
-            PAD + (1 - 2 * PAD) * (self._reparametrize(values) - self.low) / self.width
+            PAD + (1 - 2 * PAD) *
+            (self._reparametrize(values) - self.low) / self.width
         )
-        z = self._to_tensor(np.clip(scaled, CLIP, 1 - CLIP))
-        a = self._to_tensor(np.deg2rad(values[:, self.order[self.bounded :]]))
-        w = self._to_tensor(np.ones(len(values)) if weights is None else weights)
+        z = torch.tensor(np.clip(scaled, CLIP, 1 - CLIP),
+                         dtype=torch.float32, device=self.device)
+        a = torch.tensor(np.deg2rad(values[:, self.order[self.bounded:]]),
+                         dtype=torch.float32, device=self.device)
+        w = self._to_tensor(np.ones(len(values)) if weights is None else weights,
+                            dtype=torch.float32, device=self.device)
         return {
             "lethargy": (z[:, :1], None, w),
             "position": (z[:, 1:], z[:, :1], w),
@@ -294,7 +300,8 @@ class NSFlow(BaseGenerator):
             a = self.flows["angles"](z).sample()
             block = np.empty((batch, self.ndim), dtype=np.float32)
             block[:, self.order] = np.column_stack(
-                [self._decode(z.cpu().numpy()), np.rad2deg(a.cpu().numpy()) % 360]
+                [self._decode(z.cpu().numpy()), np.rad2deg(
+                    a.cpu().numpy()) % 360]
             )
             blocks.append(block)
             gc.collect()
