@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import zuko
 from torch import nn
-from torch.utils.train_data import DataLoader
+from torch.utils.data import DataLoader
 from zuko.lazy import Flow, UnconditionalTransform
 from zuko.transforms import SigmoidTransform
 
@@ -268,7 +268,7 @@ class NSFlow(BaseGenerator):
                          dtype=torch.float32, device=self.device)
         a = torch.tensor(np.deg2rad(values[:, self.order[self.bounded:]]),
                          dtype=torch.float32, device=self.device)
-        w = self._to_tensor(np.ones(len(values)) if weights is None else weights,
+        w = torch.tensor(np.ones(len(values)) if weights is None else weights,
                             dtype=torch.float32, device=self.device)
         return {
             "lethargy": (z[:, :1], None, w),
